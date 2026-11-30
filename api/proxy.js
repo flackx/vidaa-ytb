@@ -48,6 +48,16 @@ function buildClientBootstrapScript(nonceAttr) {
     try { window.Hisense_AddInsecureDomain("*"); } catch (e) {}
   }
 
+  // Kabuki can read this preference during initialization, before the userscript runs.
+  try {
+    var config = JSON.parse(localStorage.getItem("ytaf-configuration"));
+    var mode = config && config.forcePreviews;
+    if (mode === "force_on" || mode === "force_off") {
+      localStorage.setItem("yt.leanback.default::inline-playback-enabled",
+        JSON.stringify({ data: mode === "force_on" }));
+    }
+  } catch (e) {}
+
   var smartTvUA = ${JSON.stringify(SMART_TV_USER_AGENT)};
   try {
     Object.defineProperty(navigator, "userAgent", {
@@ -404,6 +414,29 @@ function resolveUpstreamUrl(reqUrl) {
   return { targetUrl, isTvHtmlEntry: false };
 }
 
+// Keep the preview's playback endpoint and duration. Only remove the
+// automatic move to Watch from YouTube's inline command.
+function removeInlineAutotransition(json) {
+  const root = JSON.parse(json);
+  const pending = [root];
+  let changed = false;
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== 'object') continue;
+    const command = value.startInlinePlaybackCommand;
+    if (command && typeof command === 'object' &&
+        ('autotransitionDelayMs' in command || command.forceSeamlessAutotransition === true)) {
+      delete command.autotransitionDelayMs;
+      command.forceSeamlessAutotransition = false;
+      changed = true;
+    }
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') pending.push(child);
+    }
+  }
+  return changed ? JSON.stringify(root) : null;
+}
+
 /**
  * Handler principal compatible Vercel Serverless Function et serveur HTTP Node.js
  */
@@ -510,6 +543,27 @@ export default async function handleProxyRequest(req, res) {
 
   try {
     let body = await readRequestBody(req);
+
+    const isYouTube = targetUrl.origin === YT_ORIGIN;
+    const isBrowse = isYouTube && targetUrl.pathname === '/youtubei/v1/browse';
+    if (isBrowse && req.method === 'POST' && body) {
+      try {
+        const browse = JSON.parse(body.toString('utf8'));
+        const client = browse.context?.client;
+        // Kabuki's early Home load uses "default"; the Home tab can use FEwhat_to_watch.
+        const isHome = browse.browseId === 'FEwhat_to_watch' ||
+          (browse.browseId === 'default' && !browse.params);
+        if (isHome && client?.clientName === 'TVHTML5') {
+          // These two fields unlock YouTube's native inline commands. Keep the
+          // compatibility context on the initial Home feed request only.
+          client.deviceMake = 'LG';
+          client.chipset = 'o18';
+          body = Buffer.from(JSON.stringify(browse), 'utf8');
+        }
+      } catch {
+        // Preserve an unrecognized payload.
+      }
+    }
 
     // Normalisation du payload /youtubei/v1/player et /youtubei/v1/next pour éviter CONTENT_CHECK_REQUIRED ("demandée en dehors de l'application YouTube")
     if (
@@ -750,7 +804,21 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const arrayBuffer = await upstreamRes.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
+    let buf = Buffer.from(arrayBuffer);
+    if (upstreamRes.ok && (isBrowse || (isYouTube && targetUrl.pathname === '/youtubei/v1/search'))) {
+      const json = buf.toString('utf8');
+      if (/"startInlinePlaybackCommand"\s*:/.test(json)) {
+        try {
+          const rewritten = removeInlineAutotransition(json);
+          if (rewritten !== null) {
+            buf = Buffer.from(rewritten, 'utf8');
+            res.removeHeader('etag');
+          }
+        } catch {
+          // Preserve the upstream response if it is not ordinary JSON.
+        }
+      }
+    }
     res.setHeader('Content-Length', String(buf.length));
     res.end(buf);
   } catch (err) {

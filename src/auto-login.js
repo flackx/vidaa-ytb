@@ -167,8 +167,8 @@ export function initPreviews() {
 
   // Delay by 2.5 seconds to ensure it applies after YouTube's initial load overrides
   setTimeout(() => {
-    setInlinePlayback(mode);
-  }, 2500); 
+    setInlinePlayback(configRead('forcePreviews'));
+  }, 2500);
 }
 
 // CSS rules live in auto-login.css and are scoped by body.ytaf-bypassing-login,
