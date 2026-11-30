@@ -7,6 +7,16 @@ An upgraded fork of webosbrew's youtube-webos with extended features, fixes, and
 - **Serveur local LAN** : lancez `npm run package:vidaa && npm run serve:vidaa` puis ouvrez `http://<IP_LOCALE>:3000/vidaa.html` sur votre téléviseur.
 - **Adaptateur VIDAA OS complet** (`src/vidaa-support.js`) : viewport `1920x1080`, normalisation de la touche Retour VIDAA (`8` / `461` / `10009` -> `Escape`), touches avance/retour rapide (`427` / `428`), correctif clavier virtuel VIDAA et installateur `Hisense_installApp` (`installer/`).
 
+### Maintaining the VIDAA YouTube fixes
+
+- **Watch history and progress.** The TV bootstrap associates Bearer authorization from the player request with the video ID and the playback nonce when supplied. It only reuses this authorization for matching same-origin watchtime and playback reports within one hour. The proxy sends those reports to the fixed YouTube origin, rejects upstream redirects, and marks the response private and non-cacheable. Keep the association in page memory and keep credential values out of diagnostics. A successful stats response alone does not establish an account history update. [Related TizenTube investigation](https://github.com/reisxd/TizenTube/pull/749)
+- **Home tile previews.** The bootstrap applies the saved Force Previews preference before YouTube starts. For the initial TVHTML5 Home feed, identified by parameterless `default` or `FEwhat_to_watch`, the proxy sets the device make and chipset to LG and o18 in the request body. This makes YouTube return its native inline preview commands. Keep the device fields scoped to Home browse requests. [Upstream issue #125](https://github.com/NicholasBly/youtube-webos/issues/125)
+- **Full-screen playback by selection.** Browse and search responses preserve the inline preview, clip duration, preview endpoint, and tile selection action. They omit the inline command's `autotransitionDelayMs` and turn off `forceSeamlessAutotransition`. Check these fields after major YouTube TV updates.
+
+Run `npm run package:vidaa` and `node --test bench/vidaa-proxy-test.mjs` before deploying. On a signed-in VIDAA TV, focus a previously unwatched Home tile for at least 45 seconds, then check history on another device before pressing OK. Verify that the tile previews inline, OK opens playback, and intended playback appears in History with progress. Also check remote navigation, ad blocking, SponsorBlock, 4K, and high-resolution thumbnails on the device.
+
+Before deploying to production, use `vercel inspect` on the production domain to record its current immutable deployment URL. To revert production, run `vercel rollback <previous-production-deployment-url>` from the linked project and verify the production domain again. [Vercel rollback documentation](https://vercel.com/docs/cli/rollback)
+
 ## Added Features
 - Full support for webOS 3, 4, 5, 6, 22, 23, 24, and 25 (2016 and newer LG TVs) (webOS 1 and 2 currently not supported)
 - Enhanced AdBlock Engine: New schema-based filtering system (cleaner Home, Search, and Shorts)

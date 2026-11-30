@@ -48,6 +48,16 @@ function buildClientBootstrapScript(nonceAttr) {
     try { window.Hisense_AddInsecureDomain("*"); } catch (e) {}
   }
 
+  // Kabuki can read this preference during initialization, before the userscript runs.
+  try {
+    var config = JSON.parse(localStorage.getItem("ytaf-configuration"));
+    var mode = config && config.forcePreviews;
+    if (mode === "force_on" || mode === "force_off") {
+      localStorage.setItem("yt.leanback.default::inline-playback-enabled",
+        JSON.stringify({ data: mode === "force_on" }));
+    }
+  } catch (e) {}
+
   var smartTvUA = ${JSON.stringify(SMART_TV_USER_AGENT)};
   try {
     Object.defineProperty(navigator, "userAgent", {
@@ -157,6 +167,91 @@ function buildClientBootstrapScript(nonceAttr) {
 
   window.__rewriteYoutubeVidaaUrl = rewriteRequestUrl;
 
+  // Playback reports can originate from an image or beacon, which cannot set
+  // an Authorization header. Keep the matching player credential in this page
+  // only. No shared credential state is needed by the serverless proxy.
+  var playbackAuthorization = null;
+
+  function localUrl(input) {
+    try {
+      var url = new URL(input, window.location.href);
+      if (url.origin === window.location.origin) return url;
+    } catch (e) {}
+    return null;
+  }
+
+  function isPlayerRequest(url) {
+    return url && url.pathname === "/youtubei/v1/player";
+  }
+
+  function rememberPlayerAuthorization(authorization, body) {
+    playbackAuthorization = null;
+    if (!authorization || !/^Bearer /i.test(authorization) || typeof body !== "string") return;
+    try {
+      var player = JSON.parse(body);
+      if (typeof player.videoId === "string" && player.videoId) {
+        playbackAuthorization = {
+          header: authorization,
+          videoId: player.videoId,
+          nonce: player.contentPlaybackNonce || player.cpn,
+          expires: Date.now() + 60 * 60 * 1000
+        };
+      }
+    } catch (e) {}
+  }
+
+  function isHistoryReport(url) {
+    return url && (url.pathname === "/api/stats/watchtime" || url.pathname === "/api/stats/playback");
+  }
+
+  function historyAuthorization(url) {
+    if (!playbackAuthorization || !isHistoryReport(url)) return null;
+    var playback = playbackAuthorization;
+    if (Date.now() >= playback.expires) {
+      playbackAuthorization = null;
+      return null;
+    }
+    if (url.searchParams.get("docid") !== playback.videoId) return null;
+    if (playback.nonce && url.searchParams.get("cpn") !== playback.nonce) return null;
+    return playback.header;
+  }
+
+  window.addEventListener("pageshow", function (event) {
+    if (event.persisted) playbackAuthorization = null;
+  });
+
+  var origFetch = typeof window.fetch === "function" && window.fetch.bind(window);
+
+  function sendHistoryReport(url, method, body) {
+    var authorization = origFetch && historyAuthorization(localUrl(url));
+    if (!authorization) return false;
+    origFetch(url, {
+      method: method,
+      body: body,
+      headers: { Authorization: authorization },
+      credentials: "same-origin",
+      redirect: "error",
+      keepalive: true
+    }).catch(function () {});
+    return true;
+  }
+
+  if (typeof HTMLImageElement !== "undefined") {
+    var imageSrc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+    if (imageSrc && imageSrc.configurable && imageSrc.set) {
+      Object.defineProperty(HTMLImageElement.prototype, "src", {
+        configurable: true,
+        enumerable: imageSrc.enumerable,
+        get: imageSrc.get,
+        set: function (value) {
+          var url = typeof value === "string" && value.indexOf("/api/stats/") !== -1 &&
+            rewriteRequestUrl(value);
+          if (!url || !sendHistoryReport(url, "GET")) imageSrc.set.call(this, value);
+        }
+      });
+    }
+  }
+
   try {
     function bustCssLink(el) {
       if (!el || el.tagName !== "LINK") return;
@@ -186,6 +281,7 @@ function buildClientBootstrapScript(nonceAttr) {
           url = rewriteRequestUrl(url);
         }
       } catch (e) {}
+      if (sendHistoryReport(url, "POST", data)) return true;
       return origBeacon(url, data);
     };
   }
@@ -209,8 +305,7 @@ function buildClientBootstrapScript(nonceAttr) {
     window.Request = PatchedRequest;
   }
 
-  if (typeof window.fetch === "function") {
-    var origFetch = window.fetch.bind(window);
+  if (origFetch) {
     window.fetch = function (input, init) {
       try {
         if (typeof input === "string") {
@@ -219,6 +314,25 @@ function buildClientBootstrapScript(nonceAttr) {
           input = rewriteRequestUrl(input.toString());
         } else if (typeof OrigRequest !== "undefined" && input instanceof OrigRequest) {
           var rewritten = rewriteRequestUrl(input.url);
+          if (rewritten === input.url && isPlayerRequest(localUrl(rewritten))) {
+            var playerRequest = new OrigRequest(input, init);
+            var playerHeader = playerRequest.headers.get("authorization");
+            return playerRequest.clone().text().then(function (body) {
+              rememberPlayerAuthorization(playerHeader, body);
+              return origFetch(playerRequest);
+            }, function () {
+              playbackAuthorization = null;
+              return origFetch(playerRequest);
+            });
+          }
+          var reportHeader = historyAuthorization(localUrl(rewritten));
+          if (reportHeader && rewritten === input.url) {
+            var requestHeaders = new Headers((init && init.headers) || input.headers);
+            if (!requestHeaders.has("authorization")) {
+              requestHeaders.set("Authorization", reportHeader);
+              return origFetch(input, Object.assign({}, init, { headers: requestHeaders, redirect: "error" }));
+            }
+          }
           if (rewritten !== input.url) {
             return input.arrayBuffer().then(function (buf) {
               return origFetch(rewritten, {
@@ -236,12 +350,28 @@ function buildClientBootstrapScript(nonceAttr) {
           }
         }
       } catch (e) {}
+      var url = typeof input === "string" && localUrl(input);
+      if (isPlayerRequest(url)) {
+        rememberPlayerAuthorization(new Headers(init && init.headers).get("authorization"), init && init.body);
+      } else {
+        var authorization = historyAuthorization(url);
+        if (authorization) {
+          var headers = new Headers(init && init.headers);
+          if (!headers.has("authorization")) {
+            headers.set("Authorization", authorization);
+            init = Object.assign({}, init, { headers: headers, redirect: "error" });
+          }
+        }
+      }
       return origFetch(input, init);
     };
   }
 
   if (typeof window.XMLHttpRequest !== "undefined") {
     var origOpen = window.XMLHttpRequest.prototype.open;
+    var origSetHeader = window.XMLHttpRequest.prototype.setRequestHeader;
+    var origSend = window.XMLHttpRequest.prototype.send;
+    var xhrPlayback = new WeakMap();
     window.XMLHttpRequest.prototype.open = function (method, url) {
       try {
         if (typeof url === "string") {
@@ -250,7 +380,32 @@ function buildClientBootstrapScript(nonceAttr) {
           arguments[1] = rewriteRequestUrl(url.toString());
         }
       } catch (e) {}
-      return origOpen.apply(this, arguments);
+      var result = origOpen.apply(this, arguments);
+      var target = localUrl(arguments[1]);
+      xhrPlayback.delete(this);
+      if (isPlayerRequest(target) || isHistoryReport(target)) {
+        xhrPlayback.set(this, { url: target, authorization: null });
+      }
+      return result;
+    };
+    window.XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+      var result = origSetHeader.apply(this, arguments);
+      var request = xhrPlayback.get(this);
+      if (request && String(name).toLowerCase() === "authorization") request.authorization = String(value);
+      return result;
+    };
+    window.XMLHttpRequest.prototype.send = function (body) {
+      var request = xhrPlayback.get(this);
+      xhrPlayback.delete(this);
+      if (request) {
+        if (isPlayerRequest(request.url)) {
+          rememberPlayerAuthorization(request.authorization, body);
+        } else if (!request.authorization) {
+          var authorization = historyAuthorization(request.url);
+          if (authorization) origSetHeader.call(this, "Authorization", authorization);
+        }
+      }
+      return origSend.apply(this, arguments);
     };
   }
 })();
@@ -397,11 +552,36 @@ function resolveUpstreamUrl(reqUrl) {
   }
 
   // 4. Toutes les autres routes YouTube (/youtubei/*, /s/*, /api/*, etc.)
-  const targetUrl = new URL(pathname + parsed.search, YT_ORIGIN);
+  const targetUrl = new URL(YT_ORIGIN);
+  targetUrl.pathname = pathname;
+  targetUrl.search = parsed.search;
   if (pathname.startsWith('/s/')) {
     targetUrl.searchParams.delete('_cb');
   }
   return { targetUrl, isTvHtmlEntry: false };
+}
+
+// Keep the preview's playback endpoint and duration. Only remove the
+// automatic move to Watch from YouTube's inline command.
+function removeInlineAutotransition(json) {
+  const root = JSON.parse(json);
+  const pending = [root];
+  let changed = false;
+  while (pending.length) {
+    const value = pending.pop();
+    if (!value || typeof value !== 'object') continue;
+    const command = value.startInlinePlaybackCommand;
+    if (command && typeof command === 'object' &&
+        ('autotransitionDelayMs' in command || command.forceSeamlessAutotransition === true)) {
+      delete command.autotransitionDelayMs;
+      command.forceSeamlessAutotransition = false;
+      changed = true;
+    }
+    for (const child of Object.values(value)) {
+      if (child && typeof child === 'object') pending.push(child);
+    }
+  }
+  return changed ? JSON.stringify(root) : null;
 }
 
 /**
@@ -511,6 +691,27 @@ export default async function handleProxyRequest(req, res) {
   try {
     let body = await readRequestBody(req);
 
+    const isYouTube = targetUrl.origin === YT_ORIGIN;
+    const isBrowse = isYouTube && targetUrl.pathname === '/youtubei/v1/browse';
+    if (isBrowse && req.method === 'POST' && body) {
+      try {
+        const browse = JSON.parse(body.toString('utf8'));
+        const client = browse.context?.client;
+        // Kabuki's early Home load uses "default"; the Home tab can use FEwhat_to_watch.
+        const isHome = browse.browseId === 'FEwhat_to_watch' ||
+          (browse.browseId === 'default' && !browse.params);
+        if (isHome && client?.clientName === 'TVHTML5') {
+          // These two fields unlock YouTube's native inline commands. Keep the
+          // compatibility context on the initial Home feed request only.
+          client.deviceMake = 'LG';
+          client.chipset = 'o18';
+          body = Buffer.from(JSON.stringify(browse), 'utf8');
+        }
+      } catch {
+        // Preserve an unrecognized payload.
+      }
+    }
+
     // Normalisation du payload /youtubei/v1/player et /youtubei/v1/next pour éviter CONTENT_CHECK_REQUIRED ("demandée en dehors de l'application YouTube")
     if (
       body &&
@@ -535,12 +736,16 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const isCorsBypass = pathname.startsWith('/cors-bypass/');
+
+    const authenticatedHistory = isYouTube && upstreamHeaders.has('authorization') &&
+      (targetUrl.pathname === '/api/stats/watchtime' || targetUrl.pathname === '/api/stats/playback');
     const upstreamRes = await fetch(targetUrl.toString(), {
       method: req.method,
       headers: upstreamHeaders,
       body,
       redirect: isCorsBypass ? 'follow' : 'manual'
     });
+
 
     // Une redirection suivie ne doit pas sortir de la liste des hôtes autorisés
     if (isCorsBypass && upstreamRes.url && !isAllowedCorsBypassUrl(new URL(upstreamRes.url))) {
@@ -553,6 +758,13 @@ export default async function handleProxyRequest(req, res) {
 
     // Gestion des redirections upstream
     if ([301, 302, 303, 307, 308].includes(upstreamRes.status)) {
+      if (authenticatedHistory) {
+        res.setHeader('Cache-Control', 'private, no-store');
+        await upstreamRes.body?.cancel();
+        res.statusCode = 502;
+        res.end();
+        return;
+      }
       const location = upstreamRes.headers.get('location');
       if (location) {
         try {
@@ -627,6 +839,8 @@ export default async function handleProxyRequest(req, res) {
     res.setHeader('Access-Control-Allow-Origin', reqOrigin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Alt-Svc', 'clear');
+
+    if (authenticatedHistory) res.setHeader('Cache-Control', 'private, no-store');
 
     const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
 
@@ -750,13 +964,27 @@ export default async function handleProxyRequest(req, res) {
     }
 
     const arrayBuffer = await upstreamRes.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
+    let buf = Buffer.from(arrayBuffer);
+    if (upstreamRes.ok && (isBrowse || (isYouTube && targetUrl.pathname === '/youtubei/v1/search'))) {
+      const json = buf.toString('utf8');
+      if (/"startInlinePlaybackCommand"\s*:/.test(json)) {
+        try {
+          const rewritten = removeInlineAutotransition(json);
+          if (rewritten !== null) {
+            buf = Buffer.from(rewritten, 'utf8');
+            res.removeHeader('etag');
+          }
+        } catch {
+          // Preserve the upstream response if it is not ordinary JSON.
+        }
+      }
+    }
     res.setHeader('Content-Length', String(buf.length));
     res.end(buf);
   } catch (err) {
-    console.error('[VIDAA Proxy Error]', err);
+    console.error('[VIDAA Proxy Error]', err.name);
     res.statusCode = 502;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.end(JSON.stringify({ error: 'Proxy error', message: err.message }));
+    res.end(JSON.stringify({ error: 'Proxy error' }));
   }
 }
