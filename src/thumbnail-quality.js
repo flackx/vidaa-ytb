@@ -71,7 +71,8 @@ const PROMOTION_DEBOUNCE = 150;
 // A correction whose tile is not on screen yet is retried rather than dropped.
 const PROMOTION_RETRY_DELAY = 900;
 const PROMOTION_MAX_ATTEMPTS = 5;
-const CACHE_KEY = 'ytaf-thumb-quality';
+const CACHE_KEY = 'ytaf-thumb-quality-v2';
+const LEGACY_CACHE_KEY = 'ytaf-thumb-quality';
 const CACHE_LIMIT = 1200;
 const CACHE_SAVE_DEBOUNCE = 4000;
 const PENDING_LIMIT = 1500;
@@ -114,8 +115,8 @@ const PROBE_LADDER = [RANK.maxresdefault];
 // A/B-test variants (hqdefault_custom_2) are captured and then rejected by the
 // RANK lookup rather than being rewritten to a name that has no custom-variant
 // equivalent.
-const THUMB_URL_RE = /^https?:\/\/i\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\/(\w+)\.(?:jpg|jpeg|webp|png)/;
-const THUMB_IN_CSS_RE = /i\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\//;
+const THUMB_URL_RE = /^(?:https?:)?\/\/i[1-9]?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\/(\w+)\.(?:jpg|jpeg|webp|png)(?=[?#]|$)/;
+const THUMB_IN_CSS_RE = /i[1-9]?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\//;
 
 const DOM_SELECTOR = 'ytlr-thumbnail-details, ytlr-surface-page, thumbnail image';
 
@@ -139,6 +140,7 @@ let enabled = !!configRead('upgradeThumbnails');
 
 /** videoId -> verified rank. Survives navigation and restarts. */
 const qualityCache = new Map();
+const retryNextLaunch = new Set();
 /** Insertion-ordered probe backlog: videoId -> true. */
 const probeQueue = new Map();
 const inFlight = new Set();
@@ -192,7 +194,8 @@ function capSet(map, key, value, limit) {
 
 function loadCache() {
   try {
-    const raw = window.localStorage.getItem(CACHE_KEY);
+    const current = window.localStorage.getItem(CACHE_KEY);
+    const raw = current === null ? window.localStorage.getItem(LEGACY_CACHE_KEY) : current;
     if (!raw) return;
     const parts = raw.split(',');
     for (let i = 0; i < parts.length; i++) {
@@ -200,7 +203,9 @@ function loadCache() {
       const sep = entry.lastIndexOf(':');
       if (sep < 1) continue;
       const rank = +entry.slice(sep + 1);
-      if (rank >= 0 && rank < QUALITY_NAMES.length) qualityCache.set(entry.slice(0, sep), rank);
+      if (rank >= 0 && rank < QUALITY_NAMES.length && (current !== null || rank > FLOOR_RANK)) {
+        qualityCache.set(entry.slice(0, sep), rank);
+      }
     }
     debugLog(`loaded ${qualityCache.size} cached qualities`);
   } catch {
@@ -217,7 +222,7 @@ function saveCache() {
     let skip = qualityCache.size - CACHE_LIMIT;
     qualityCache.forEach((rank, id) => {
       if (skip-- > 0) return;
-      out.push(id + ':' + rank);
+      if (!retryNextLaunch.has(id)) out.push(id + ':' + rank);
     });
     window.localStorage.setItem(CACHE_KEY, out.join(','));
   } catch {
@@ -261,8 +266,8 @@ function buildUrl(videoId, name, forceJpeg) {
 function upgradeEntry(entry, proven) {
   const url = entry.url;
   // Cheap rejection first: almost every string in a response is not a URL.
-  if (typeof url !== 'string' || url.charCodeAt(0) !== 104 /* h */) return null;
-  if (url.indexOf('i.ytimg.com/vi') === -1) return null;
+  if (typeof url !== 'string' || (url[0] !== 'h' && url[0] !== '/')) return null;
+  if (url.indexOf('.ytimg.com/vi') === -1) return null;
 
   const match = THUMB_URL_RE.exec(url);
   if (!match) return null;
@@ -307,9 +312,9 @@ function upgradeEntry(entry, proven) {
   // a probe verifies the exact URL it fetched. At or below it we are relying on
   // hqdefault always existing, which is a `/vi/` guarantee only.
   const next = buildUrl(videoId, QUALITY_NAMES[target], target <= GUARANTEED_RANK);
+  if (unresolved) trackPending(videoId, entry, ceilingBeforeMode);
   if (next === url) return 0;
   entry.url = next;
-  if (unresolved) trackPending(videoId, entry, ceilingBeforeMode);
   return 1;
 }
 
@@ -334,7 +339,7 @@ function trackPending(videoId, entry, floor) {
   // an hq720 rung YouTube itself shipped down to hqdefault.
   const known = provenFloor.get(videoId);
   if (known === undefined || floor > known) provenFloor.set(videoId, floor);
-  if (entries.length < 8) entries.push(entry);
+  if (entries.length < 8 && entries.indexOf(entry) === -1) entries.push(entry);
 }
 
 /**
@@ -395,7 +400,10 @@ function upgradeItem(item) {
 
   changed += upgradeContainer(item.previewButtonRenderer?.thumbnail);
   changed += upgradeContainer(item.pivotVideoRenderer?.thumbnail);
-  changed += upgradeContainer(item.lockupViewModel?.contentImage?.thumbnailViewModel?.image);
+  const lockup = item.lockupViewModel;
+  changed += upgradeContainer(lockup?.contentImage?.thumbnailViewModel?.image);
+  changed += upgradeContainer(lockup?.rendererContext?.commandContext?.onLongPress
+    ?.innertubeCommand?.showMenuCommand?.thumbnail);
   // Legacy renderers — not produced by current tvhtml5 builds, but free.
   changed += upgradeContainer(item.gridVideoRenderer?.thumbnail);
   changed += upgradeContainer(item.compactVideoRenderer?.thumbnail);
@@ -585,6 +593,7 @@ export function upgradeResponseThumbnails(data, responseType) {
   // Checked before the switch: any response type can carry a continuation
   // alongside its own contents, and the type it gets classified as depends on
   // whichever signature detectResponseType() happens to test first.
+  const queuedBefore = probeQueue.size;
   let changed = data.continuationContents ? upgradeContinuation(data) : 0;
 
   switch (responseType) {
@@ -619,7 +628,7 @@ export function upgradeResponseThumbnails(data, responseType) {
       break;
     default:
       changed += scanForThumbnails(data);
-      if (changed) deferProbes();
+      if (changed || probeQueue.size > queuedBefore) deferProbes();
       return changed;
   }
 
@@ -627,7 +636,7 @@ export function upgradeResponseThumbnails(data, responseType) {
   if (changed === 0) changed += scanForThumbnails(data);
 
   if (DEBUG && changed) debugLog(`${responseType}: rewrote ${changed} thumbnail URLs`);
-  if (changed) deferProbes();
+  if (changed || probeQueue.size > queuedBefore) deferProbes();
   // Scrolling is what brings a stale tile on screen, and scrolling is what
   // produces parses - so this is the cheapest possible trigger for a retry.
   if (pendingPromotions.size > 0 && !promoteTimer) {
@@ -650,23 +659,24 @@ function headExists(url) {
       xhr = new XMLHttpRequest();
       xhr.open('HEAD', url, true);
     } catch {
-      resolve(false);
+      resolve(null);
       return;
     }
     xhr.timeout = PROBE_TIMEOUT;
     xhr.onload = () => {
-      if (xhr.status < 200 || xhr.status >= 300) return resolve(false);
+      if (xhr.status === 404 || xhr.status === 410) return resolve(false);
+      if (xhr.status < 200 || xhr.status >= 300) return resolve(null);
       const length = parseInt(xhr.getResponseHeader('Content-Length'), 10);
       // A grey placeholder answers 200 with a tiny body; treat it as missing.
-      resolve(isNaN(length) ? true : length > PLACEHOLDER_MAX_BYTES);
+      resolve(isNaN(length) ? null : length > PLACEHOLDER_MAX_BYTES);
     };
-    xhr.onerror = () => resolve(false);
-    xhr.ontimeout = () => resolve(false);
-    xhr.onabort = () => resolve(false);
+    xhr.onerror = () => resolve(null);
+    xhr.ontimeout = () => resolve(null);
+    xhr.onabort = () => resolve(null);
     try {
       xhr.send();
     } catch {
-      resolve(false);
+      resolve(null);
     }
   });
 }
@@ -691,7 +701,7 @@ function imageExists(url) {
     try {
       img = new Image();
     } catch {
-      resolve(false);
+      resolve(null);
       return;
     }
     let settled = false;
@@ -705,8 +715,8 @@ function imageExists(url) {
     // A missing derivative can also come back 200 with a grey placeholder, which
     // loads fine and has to be caught on its dimensions instead.
     img.onload = () => finish(img.naturalWidth > PLACEHOLDER_MAX_WIDTH);
-    img.onerror = () => finish(false);
-    setTimeout(() => finish(false), PROBE_TIMEOUT);
+    img.onerror = () => finish(null);
+    setTimeout(() => finish(null), PROBE_TIMEOUT);
     img.src = url;
   });
 }
@@ -732,7 +742,9 @@ async function resolveQuality(videoId, onScreen) {
   const check = onScreen ? imageExists : headExists;
   for (let i = 0; i < PROBE_LADDER.length; i++) {
     const rank = PROBE_LADDER[i];
-    if (await check(buildUrl(videoId, QUALITY_NAMES[rank]))) return rank;
+    const available = await check(buildUrl(videoId, QUALITY_NAMES[rank]));
+    if (available === null) return null;
+    if (available) return rank;
     if (!enabled) break;
   }
   return FLOOR_RANK;
@@ -766,6 +778,7 @@ function onProbeDone(videoId, rank) {
   // video is re-scheduled by the next parse that mentions it, and on a surface
   // where the same tiles scroll past repeatedly that is an endless retry loop.
   const resolved = typeof rank === 'number' ? rank : FLOOR_RANK;
+  if (rank === null) retryNextLaunch.add(videoId);
   capSet(qualityCache, videoId, resolved, CACHE_LIMIT);
   scheduleSave();
 

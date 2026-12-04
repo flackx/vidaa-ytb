@@ -27,6 +27,15 @@ const makeConfig = (env) => {
         userScript: {
           import: './src/userScript.js',
           filename: 'webOSUserScripts/[name].js'
+        },
+        vidaaThumbnailStart: {
+          import: './src/vidaa-thumbnail-start.js',
+          filename: 'webOSUserScripts/[name].js'
+        },
+        vidaaUserScript: {
+          import: './src/userScript.js',
+          dependOn: 'vidaaThumbnailStart',
+          filename: 'webOSUserScripts/[name].js'
         }
       },
       resolve: {

@@ -863,7 +863,14 @@ export default async function handleProxyRequest(req, res) {
         html = bootstrapMarkup + html;
       }
 
-      const userScriptTag = `<script src="/webOSUserScripts/userScript.js"${nonceAttr}></script>`;
+      const kabukiScript = /<script\b[^>]*\bsrc=["'][^"']*\/s\/_\/kabuki\/_\/js\/[^"']+["'][^>]*>/i;
+      const splitUserscript = kabukiScript.test(html);
+      if (splitUserscript) {
+        const earlyTag = `<script src="/webOSUserScripts/vidaaThumbnailStart.js"${nonceAttr}></script>`;
+        html = html.replace(kabukiScript, (tag) => earlyTag + tag);
+      }
+      const userScriptName = splitUserscript ? 'vidaaUserScript' : 'userScript';
+      const userScriptTag = `<script src="/webOSUserScripts/${userScriptName}.js"${nonceAttr}></script>`;
       if (html.includes('</body>')) {
         html = html.replace('</body>', `${userScriptTag}</body>`);
       } else {
@@ -960,6 +967,16 @@ export default async function handleProxyRequest(req, res) {
           res.end();
         }
       }
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      // The response body is empty by definition. Keep the upstream size so
+      // thumbnail probes can distinguish a full image from a placeholder.
+      if (upstreamContentLength !== null && !upstreamContentEncoding) {
+        res.setHeader('Content-Length', upstreamContentLength);
+      }
+      res.end();
       return;
     }
 

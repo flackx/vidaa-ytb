@@ -1,0 +1,83 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import vm from 'node:vm';
+import fs from 'node:fs';
+import proxy from '../api/proxy.js';
+
+function request(url, method = 'GET') {
+  const headers = new Headers();
+  const response = {
+    setHeader: (name, value) => headers.set(name, value),
+    end(body) { this.body = body; },
+    headers
+  };
+  return proxy({ url, method, headers: {} }, response).then(() => response);
+}
+
+test('VIDAA starts the thumbnail hook ahead of the YouTube bootstrap', async (t) => {
+  const body = '<head></head><body><script src="/s/_/kabuki/_/js/base.js"></script></body>';
+  t.mock.method(globalThis, 'fetch', async () => new Response(body));
+  const result = await request('/tv');
+  const html = result.body;
+  assert.ok(html.indexOf('vidaaThumbnailStart.js') >= 0);
+  assert.ok(html.indexOf('vidaaThumbnailStart.js') < html.indexOf('src="/s/_/kabuki/_/js/base.js"'));
+  assert.ok(html.indexOf('src="/s/_/kabuki/_/js/base.js"') < html.indexOf('vidaaUserScript.js'));
+});
+
+test('image HEAD keeps the upstream image length without a response body', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+    headers: { 'content-type': 'image/jpeg', 'content-length': '65324' }
+  }));
+  const path = '/cors-bypass/' + encodeURIComponent('https://i.ytimg.com/vi/fixture/maxresdefault.jpg');
+  const result = await request(path, 'HEAD');
+  assert.equal(result.headers.get('content-length'), '65324');
+  assert.equal(result.body, undefined);
+});
+
+test('saved quality, legacy cache migration, and mixed thumbnail formats', async () => {
+  const code = fs.readFileSync(new URL('../src/thumbnail-quality.js', import.meta.url), 'utf8')
+    .replace(/^import .*$/m, '').replaceAll('export function ', 'function ');
+  const cache = new Map([['ytaf-thumb-quality', 'fixture:2,known:5']]);
+  const requests = [];
+  const idle = [];
+  const context = {
+    configRead: (key) => key === 'upgradeThumbnails',
+    configAddChangeListener() {},
+    document: { addEventListener() {} },
+    window: {
+      addEventListener() {},
+      requestIdleCallback(callback) { idle.push(callback); return idle.length; },
+      localStorage: { getItem: (key) => cache.get(key) ?? null, setItem: (key, value) => cache.set(key,value) }
+    },
+    setTimeout() { return 1; },
+    clearTimeout() {},
+    XMLHttpRequest: class {
+      open(method, url) { requests.push([method, url]); }
+      getResponseHeader() { return this.length; }
+      send() { this.status = 200; this.length = '65324'; this.onload(); }
+    }
+  };
+  vm.createContext(context);
+  vm.runInContext(code, context);
+  const fixture = { url: '//i9.ytimg.com/vi_webp/fixture/mqdefault.webp' };
+  const known = { url: 'https://i.ytimg.com/vi/known/hqdefault.jpg' };
+  const alreadyCanonical = { url: 'https://i.ytimg.com/vi/lazy/hqdefault.jpg' };
+  const untouched = { url: 'https://i.ytimg.com/vi/custom/hq720_2.jpg' };
+  const lockup = { contentImage: { thumbnailViewModel: { image: { sources: [fixture, untouched, alreadyCanonical] } } },
+    rendererContext: { commandContext: { onLongPress: { innertubeCommand: { showMenuCommand: { thumbnail: { thumbnails: [known] } } } } } } };
+  const data = { contents: { sectionListRenderer: { contents: [{ lockupViewModel: lockup }] } } };
+  assert.equal(context.upgradeResponseThumbnails(data, 'SEARCH'), 2);
+  assert.match(fixture.url, /hqdefault\.jpg$/);
+  assert.match(known.url, /maxresdefault\.jpg$/);
+  assert.match(untouched.url, /hq720_2\.jpg$/);
+  idle.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(requests, [
+    ['HEAD', 'https://i.ytimg.com/vi/fixture/maxresdefault.jpg'],
+    ['HEAD', 'https://i.ytimg.com/vi/lazy/maxresdefault.jpg']
+  ]);
+  assert.match(fixture.url, /maxresdefault\.jpg$/);
+  assert.match(alreadyCanonical.url, /maxresdefault\.jpg$/);
+  context.upgradeResponseThumbnails(data, 'SEARCH');
+  assert.equal(requests.length, 2);
+});

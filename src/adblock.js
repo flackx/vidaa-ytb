@@ -1001,6 +1001,9 @@ export function initAdblock() {
   if (isHooked) return;
   if (DEBUG) console.info('[AdBlock] Initializing hybrid hook (Debug Mode: ' + DEBUG + ')');
 
+  if (typeof window.__finishVidaaThumbnailBootstrap === 'function') {
+    window.__finishVidaaThumbnailBootstrap();
+  }
   origParse = JSON.parse;
   // Assigned directly rather than wrapped in a forwarding closure: that
   // wrapper added a call frame to every JSON.parse in the app.
