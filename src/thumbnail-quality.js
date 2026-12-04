@@ -303,6 +303,13 @@ function upgradeEntry(entry, proven) {
   // is no safe mapping to a different name, so leave it exactly as sent.
   if (currentRank === undefined) return null;
 
+  // VIDAA gets a stable URL whose response is the first available derivative.
+  // The browser makes one image request and retains its normal HTTP cache.
+  if (window.__VIDAA_THUMBNAIL_RESOLVER__ && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+    entry.url = window.location.origin + '/__vidaa_thumbnail/' + videoId + '.jpg';
+    return 1;
+  }
+
   const verified = qualityCache.get(videoId);
 
   let ceiling = proven === undefined ? GUARANTEED_RANK : proven;

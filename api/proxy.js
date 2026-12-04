@@ -12,6 +12,48 @@ export const SMART_TV_USER_AGENT =
 const YT_ORIGIN = 'https://www.youtube.com';
 const YT_TV_URL = 'https://www.youtube.com/tv';
 
+const VIDAA_THUMBNAIL_PATH = /^\/__vidaa_thumbnail\/([A-Za-z0-9_-]{11})\.jpg$/;
+
+async function serveVidaaThumbnail(videoId, req, res) {
+  const variants = ['maxresdefault', 'hq720', 'hqdefault'];
+  let transientFailure = false;
+  for (const variant of variants) {
+    try {
+      const response = await fetch('https://i.ytimg.com/vi/' + videoId + '/' + variant + '.jpg', {
+        redirect: 'error',
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!response.ok || !response.headers.get('content-type')?.startsWith('image/jpeg')) {
+        await response.body?.cancel();
+        if (response.status !== 404 && response.status !== 410) transientFailure = true;
+        continue;
+      }
+      if (Number(response.headers.get('content-length')) > 4 * 1024 * 1024) {
+        await response.body?.cancel();
+        transientFailure = true;
+        continue;
+      }
+      const data = Buffer.from(await response.arrayBuffer());
+      // The CDN sometimes returns a small placeholder with HTTP 200.
+      if ((variant !== 'hqdefault' && data.length <= 5000) ||
+          data[0] !== 0xff || data[1] !== 0xd8) continue;
+      const lifetime = transientFailure ? 120 : variant === 'hqdefault' ? 3600 : 86400;
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.setHeader('Content-Length', String(data.length));
+      res.setHeader('Cache-Control', 'private, max-age=' + lifetime);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.statusCode = 200;
+      res.end(req.method === 'HEAD' ? undefined : data);
+      return;
+    } catch {
+      transientFailure = true;
+    }
+  }
+  res.statusCode = transientFailure ? 502 : 404;
+  res.setHeader('Cache-Control', 'no-store');
+  res.end();
+}
+
 const STATIC_MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -41,6 +83,7 @@ function buildClientBootstrapScript(nonceAttr) {
 (function bootstrapYoutubeVidaa() {
   window.__ORIGINAL_USER_AGENT__ = navigator.userAgent || "";
   window.__NUVIO_PLATFORM__ = "vidaa";
+  window.__VIDAA_THUMBNAIL_RESOLVER__ = true;
   window.__YOUTUBE_PLATFORM__ = "vidaa";
   document.documentElement.classList.add("vidaa-tv");
 
@@ -610,6 +653,21 @@ export default async function handleProxyRequest(req, res) {
 
   const reqUrl = req.url || '/';
   const pathname = reqUrl.split('?')[0];
+  if (pathname.startsWith('/__vidaa_thumbnail/')) {
+    const thumbnail = VIDAA_THUMBNAIL_PATH.exec(pathname);
+    if (!thumbnail) {
+      res.statusCode = 404;
+      res.end();
+    } else if (req.method !== 'GET' && req.method !== 'HEAD') {
+      res.statusCode = 405;
+      res.setHeader('Allow', 'GET, HEAD');
+      res.end();
+    } else {
+      await serveVidaaThumbnail(thumbnail[1], req, res);
+    }
+    return;
+  }
+
 
   // Servir les fichiers statiques locaux (vidaa.html, index.html, userScript.js, manifest.json, sw.js, icon.png, etc.)
   if (

@@ -130,3 +130,27 @@ test('verified thumbnails update on-screen backgrounds and responsive images wit
   assert.deepEqual(responsive.changes,[['srcset',high],['src',high]]);
   assert.deepEqual(custom.changes,[]);
 });
+
+test('VIDAA returns the best CDN derivative in one browser response', async (t) => {
+  const calls = [];
+  const image = Buffer.alloc(8000);
+  image[0] = 0xff;
+  image[1] = 0xd8;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    calls.push(url);
+    assert.equal(init.redirect, 'error');
+    assert.equal(init.headers, undefined);
+    if (url.endsWith('maxresdefault.jpg')) return new Response(null, {status:404});
+    return new Response(image, {headers:{'content-type':'image/jpeg'}});
+  });
+  const result = await request('/__vidaa_thumbnail/AbCdEf_1234.jpg');
+  assert.equal(result.statusCode, 200);
+  assert.deepEqual(result.body, image);
+  assert.equal(result.headers.get('cache-control'), 'private, max-age=86400');
+  assert.deepEqual(calls, [
+    'https://i.ytimg.com/vi/AbCdEf_1234/maxresdefault.jpg',
+    'https://i.ytimg.com/vi/AbCdEf_1234/hq720.jpg'
+  ]);
+  assert.equal((await request('/__vidaa_thumbnail/not-valid.jpg')).statusCode,404);
+  assert.equal(calls.length,2);
+});
