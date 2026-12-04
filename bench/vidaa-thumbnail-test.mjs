@@ -166,6 +166,7 @@ test('VIDAA resolves cached tile backgrounds before they are assigned', () => {
   const context = vm.createContext({
     configRead: key => key === 'upgradeThumbnails', configAddChangeListener() {},
     document: { addEventListener() {} }, CSSStyleDeclaration: Style,
+    URL, atob,
     window: { addEventListener() {}, __VIDAA_THUMBNAIL_RESOLVER__: true,
       location: { origin: 'http://vidaa.example' }, localStorage: { getItem: () => null } },
     setTimeout() { return 1; }, clearTimeout() {}
@@ -181,6 +182,12 @@ test('VIDAA resolves cached tile backgrounds before they are assigned', () => {
   assert.equal(style['background-image'], expected);
   style.backgroundImage = 'url("' + custom + '")';
   assert.equal(style.background, 'url("' + custom + '")');
+  const resize = width => Buffer.from([250,134,178,155,1,3,8,(width & 127) | 128,width >> 7]).toString('base64url');
+  style.backgroundImage = 'url("' + custom + '?sqp=' + resize(320) + '")';
+  assert.equal(style.background, expected);
+  const larger = custom + '?sqp=' + resize(720);
+  style.backgroundImage = 'url("' + larger + '")';
+  assert.equal(style.background, 'url("' + larger + '")');
 });
 
 test('VIDAA reuses the largest original URL for each custom thumbnail variant', () => {
@@ -189,15 +196,18 @@ test('VIDAA reuses the largest original URL for each custom thumbnail variant', 
   const ctx = vm.createContext({
     configRead: key => key === 'upgradeThumbnails', configAddChangeListener() {},
     document: { addEventListener() {} },
-    window: { addEventListener() {}, __VIDAA_THUMBNAIL_RESOLVER__: true, localStorage: { getItem: () => null } },
+    window: { addEventListener() {}, __VIDAA_THUMBNAIL_RESOLVER__: true, location: { origin: 'http://vidaa.example' }, localStorage: { getItem: () => null } },
     setTimeout() { return 1; }, clearTimeout() {}
   });
   vm.runInContext(code, ctx);
   const base = 'https://i.ytimg.com/vi/AbCdEf_1234/hq720_custom_';
   const low = { width: 360, url: base + '2.jpg?sqp=originalSmall' };
   const high = { width: 720, url: base + '2.jpg?sqp=originalLarge' };
-  const other = { width: 360, url: base + '1.jpg?sqp=differentArtwork' };
+  const other = { width: 720, url: base + '1.jpg?sqp=differentArtwork' };
   assert.equal(ctx.upgradeContainer({ sources: [low, high, other] }), 1);
   assert.equal(low.url, high.url);
   assert.equal(other.url, base + '1.jpg?sqp=differentArtwork');
+  const onlySmall = { width: 320, url: base + '3.jpg?sqp=singleSmallVariant' };
+  assert.equal(ctx.upgradeContainer({ sources: [onlySmall] }), 1);
+  assert.equal(onlySmall.url, 'http://vidaa.example/__vidaa_thumbnail/AbCdEf_1234.jpg');
 });

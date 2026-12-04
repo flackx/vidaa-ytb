@@ -117,6 +117,7 @@ const PROBE_LADDER = [RANK.maxresdefault];
 // equivalent.
 const THUMB_URL_RE = /^(?:https?:)?\/\/i[1-9]?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\/(\w+)\.(?:jpg|jpeg|webp|png)(?=[?#]|$)/;
 const FIRST_CSS_URL = /^url\(\s*["']?([^\s"')]+)/i;
+const CUSTOM_THUMB_NAME = /^(?:default|mqdefault|hqdefault|sddefault|hq720|maxresdefault)_(?:custom_)?[0-9]+$/;
 
 const DOM_SELECTOR = [
   'ytlr-thumbnail-details',
@@ -132,10 +133,42 @@ function thumbnailMatch(url) {
   return match && RANK[match[2]] !== undefined ? match : null;
 }
 
-export function resolveVidaaThumbnailUrl(url) {
+function thumbnailCropWidth(url) {
+  try {
+    const resize = new URL(url, window.location.href).searchParams.get('sqp');
+    if (!resize || resize.length > 1024) return 0;
+    const base64 = resize.replace(/-/g, '+').replace(/_/g, '/');
+    const data = atob(base64 + '='.repeat((4 - base64.length % 4) % 4));
+    const dimensionsField = String.fromCharCode(250, 134, 178, 155, 1);
+    let offset = data.indexOf(dimensionsField);
+    if (offset < 0) return 0;
+    offset += dimensionsField.length;
+    // The resize message is length-delimited. Its first field is the width.
+    while (offset < data.length && data.charCodeAt(offset++) >= 128) {}
+    if (data.charCodeAt(offset++) !== 8) return 0;
+    let width = 0;
+    for (let shift = 0; shift <= 14 && offset < data.length; shift += 7) {
+      const byte = data.charCodeAt(offset++);
+      width += (byte & 127) << shift;
+      if (byte < 128) return width <= 4096 ? width : 0;
+    }
+  } catch {
+    // Preserve unrecognized resize formats.
+  }
+  return 0;
+}
+
+export function resolveVidaaThumbnailUrl(url, declaredWidth) {
   if (!enabled || !window.__VIDAA_THUMBNAIL_RESOLVER__ || typeof url !== 'string') return url;
-  const match = thumbnailMatch(url);
+  const match = THUMB_URL_RE.exec(url);
   if (!match || !/^[A-Za-z0-9_-]{11}$/.test(match[1])) return url;
+  if (RANK[match[2]] === undefined) {
+    if (!CUSTOM_THUMB_NAME.test(match[2])) return url;
+    const width = thumbnailCropWidth(url) || declaredWidth;
+    // Keep YouTube's alternative artwork when its rendition is already sharp
+    // or when we cannot establish that it is undersized.
+    if (!(width > 0 && width <= 480)) return url;
+  }
   return window.location.origin + '/__vidaa_thumbnail/' + match[1] + '.jpg';
 }
 
@@ -306,17 +339,14 @@ function upgradeEntry(entry, proven) {
 
   const videoId = match[1];
   const currentRank = RANK[match[2]];
-  // Unknown basename: an A/B custom variant, a storyboard, something new. There
-  // is no safe mapping to a different name, so leave it exactly as sent.
-  if (currentRank === undefined) return null;
-
   // VIDAA gets a stable URL whose response is the first available derivative.
   // The browser makes one image request and retains its normal HTTP cache.
-  const resolved = resolveVidaaThumbnailUrl(url);
+  const resolved = resolveVidaaThumbnailUrl(url, entry.width);
   if (resolved !== url) {
     entry.url = resolved;
     return 1;
   }
+  if (currentRank === undefined) return null;
 
   const verified = qualityCache.get(videoId);
 
@@ -404,13 +434,12 @@ function upgradeContainer(container) {
     const m = THUMB_URL_RE.exec(entry.url);
     const r = m ? RANK[m[2]] : undefined;
     if (r !== undefined && r > proven) proven = r;
-    if (window.__VIDAA_THUMBNAIL_RESOLVER__ && m && /^(?:hq720|hqdefault|sddefault|mqdefault|maxresdefault)_(?:custom_)?[0-9]+$/.test(m[2]) &&
-        typeof entry.width === 'number' && entry.width > 0) {
-      // Custom artwork is often only available with its original CDN query.
-      // Compare sizes within exactly the same variant and keep the full URL.
+    if (window.__VIDAA_THUMBNAIL_RESOLVER__ && m && CUSTOM_THUMB_NAME.test(m[2])) {
+      // Compare within exactly the same variant and keep the full CDN URL.
+      const width = thumbnailCropWidth(entry.url) || entry.width;
       const current = customSources.get(m[0]);
-      if (!current || entry.width > current.width) {
-        customSources.set(m[0], { width: entry.width, url: entry.url });
+      if (width > 0 && (!current || width > current.width)) {
+        customSources.set(m[0], { width, url: entry.url });
       }
     }
   }
@@ -422,9 +451,11 @@ function upgradeContainer(container) {
     if (typeof entry.url !== 'string') continue;
     const match = customSources.size && THUMB_URL_RE.exec(entry.url);
     const custom = match && customSources.get(match[0]);
-    if (custom && custom.width > entry.width && custom.url !== entry.url) {
-      entry.url = custom.url;
-      changed++;
+    if (custom && custom.width > 480) {
+      if (custom.url !== entry.url) {
+        entry.url = custom.url;
+        changed++;
+      }
     } else {
       changed += upgradeEntry(entry, proven);
     }
