@@ -132,6 +132,13 @@ function thumbnailMatch(url) {
   return match && RANK[match[2]] !== undefined ? match : null;
 }
 
+export function resolveVidaaThumbnailUrl(url) {
+  if (!enabled || !window.__VIDAA_THUMBNAIL_RESOLVER__ || typeof url !== 'string') return url;
+  const match = thumbnailMatch(url);
+  if (!match || !/^[A-Za-z0-9_-]{11}$/.test(match[1])) return url;
+  return window.location.origin + '/__vidaa_thumbnail/' + match[1] + '.jpg';
+}
+
 function renderedThumbnail(element) {
   if (element.tagName === 'IMG') {
     const source = element.getAttribute('srcset');
@@ -305,8 +312,9 @@ function upgradeEntry(entry, proven) {
 
   // VIDAA gets a stable URL whose response is the first available derivative.
   // The browser makes one image request and retains its normal HTTP cache.
-  if (window.__VIDAA_THUMBNAIL_RESOLVER__ && /^[A-Za-z0-9_-]{11}$/.test(videoId)) {
-    entry.url = window.location.origin + '/__vidaa_thumbnail/' + videoId + '.jpg';
+  const resolved = resolveVidaaThumbnailUrl(url);
+  if (resolved !== url) {
+    entry.url = resolved;
     return 1;
   }
 
@@ -665,7 +673,10 @@ export function upgradeResponseThumbnails(data, responseType) {
   }
 
   // A known response type that yielded nothing means the shape moved.
-  if (changed === 0) changed += scanForThumbnails(data);
+  if (window.__VIDAA_THUMBNAIL_RESOLVER__ && responseType === 'HOME_BROWSE') {
+    // Home can mix old shelves with newer renderer shapes in one response.
+    changed += scanForThumbnails(getByPath(data, P.HOME));
+  } else if (changed === 0) changed += scanForThumbnails(data);
 
   if (DEBUG && changed) debugLog(`${responseType}: rewrote ${changed} thumbnail URLs`);
   if (changed || probeQueue.size > queuedBefore) deferProbes();

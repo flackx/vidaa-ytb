@@ -154,3 +154,31 @@ test('VIDAA returns the best CDN derivative in one browser response', async (t) 
   assert.equal((await request('/__vidaa_thumbnail/not-valid.jpg')).statusCode,404);
   assert.equal(calls.length,2);
 });
+
+test('VIDAA resolves cached tile backgrounds before they are assigned', () => {
+  const clean = code => code.replace(/^import .*$/m, '').replaceAll('export function ', 'function ');
+  const quality = clean(fs.readFileSync(new URL('../src/thumbnail-quality.js', import.meta.url), 'utf8'));
+  const early = clean(fs.readFileSync(new URL('../src/vidaa-thumbnail-start.js', import.meta.url), 'utf8'));
+  class Style {
+    set backgroundImage(value) { this.background = value; }
+    setProperty(name, value) { this[name] = value; }
+  }
+  const context = vm.createContext({
+    configRead: key => key === 'upgradeThumbnails', configAddChangeListener() {},
+    document: { addEventListener() {} }, CSSStyleDeclaration: Style,
+    window: { addEventListener() {}, __VIDAA_THUMBNAIL_RESOLVER__: true,
+      location: { origin: 'http://vidaa.example' }, localStorage: { getItem: () => null } },
+    setTimeout() { return 1; }, clearTimeout() {}
+  });
+  vm.runInContext(quality + early, context);
+  const original = 'https://i.ytimg.com/vi/AbCdEf_1234/hqdefault.jpg';
+  const custom = 'https://i.ytimg.com/vi/AbCdEf_1234/hq720_2.jpg';
+  const expected = 'url("http://vidaa.example/__vidaa_thumbnail/AbCdEf_1234.jpg")';
+  const style = new Style();
+  style.backgroundImage = 'url("' + original + '")';
+  assert.equal(style.background, expected);
+  style.setProperty('background-image', 'url(' + original + ')');
+  assert.equal(style['background-image'], expected);
+  style.backgroundImage = 'url("' + custom + '")';
+  assert.equal(style.background, 'url("' + custom + '")');
+});

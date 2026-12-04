@@ -1,4 +1,4 @@
-import { thumbnailHookRequired, upgradeResponseThumbnails } from './thumbnail-quality.js';
+import { resolveVidaaThumbnailUrl, thumbnailHookRequired, upgradeResponseThumbnails } from './thumbnail-quality.js';
 
 // Kabuki's first response can arrive before the full userscript runs.
 if (thumbnailHookRequired()) {
@@ -18,4 +18,30 @@ if (thumbnailHookRequired()) {
     if (JSON.parse === earlyParse) JSON.parse = parse;
     delete window.__finishVidaaThumbnailBootstrap;
   };
+}
+
+// Cached or dynamically created tiles can bypass JSON.parse. Resolve their
+// background URL before it reaches the browser's image loader.
+if (window.__VIDAA_THUMBNAIL_RESOLVER__ && typeof CSSStyleDeclaration !== 'undefined') {
+  const styles = CSSStyleDeclaration.prototype;
+  const rewriteBackground = value => {
+    if (typeof value !== 'string' || value.indexOf('.ytimg.com/vi') === -1) return value;
+    return value.replace(/url\(\s*(["']?)([^"')\s]+)\1\s*\)/gi, (whole, quote, url) => {
+      const resolved = resolveVidaaThumbnailUrl(url);
+      return resolved === url ? whole : 'url("' + resolved + '")';
+    });
+  };
+  const property = Object.getOwnPropertyDescriptor(styles, 'backgroundImage');
+  if (property?.configurable && typeof property.set === 'function') {
+    Object.defineProperty(styles, 'backgroundImage', {
+      ...property,
+      set(value) { property.set.call(this, rewriteBackground(value)); }
+    });
+  }
+  const setProperty = styles.setProperty;
+  if (typeof setProperty === 'function') {
+    styles.setProperty = function (name, value, priority) {
+      return setProperty.call(this, name, name === 'background-image' ? rewriteBackground(value) : value, priority);
+    };
+  }
 }
