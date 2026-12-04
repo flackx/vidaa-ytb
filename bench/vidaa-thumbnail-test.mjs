@@ -99,3 +99,34 @@ test('saved quality, legacy cache migration, and mixed thumbnail formats', async
   assert.match(cache.get('ytaf-thumb-quality-v2'), /missing:2/);
   assert.doesNotMatch(cache.get('ytaf-thumb-quality-v2'), /transient:/);
 });
+
+test('verified thumbnails update on-screen backgrounds and responsive images without a reload', () => {
+  const code = fs.readFileSync(new URL('../src/thumbnail-quality.js', import.meta.url), 'utf8')
+    .replace(/^import .*$/m, '').replaceAll('export function ', 'function ');
+  const base = 'https://i.ytimg.com/vi/fixture/';
+  const low = base + 'hqdefault.jpg';
+  const high = base + 'maxresdefault.jpg';
+  const background = { tagName: 'DIV', style: { backgroundImage: 'url("' + low + '")' } };
+  const makeImage = (source) => {
+    const attributes = new Map([['src', low], ['srcset', source]]);
+    const changes = [];
+    return {
+      tagName: 'IMG', currentSrc: low, changes,
+      getAttribute: name => attributes.get(name) ?? null,
+      setAttribute(name, value) { attributes.set(name, value); changes.push([name, value]); }
+    };
+  };
+  const responsive = makeImage(low + ' 480w, ' + base + 'sddefault.jpg 640w');
+  const custom = makeImage(low + ' 480w, ' + base + 'hq720_2.jpg 1280w');
+  const document = { addEventListener() {}, querySelectorAll: () => [background,responsive,custom] };
+  const context = vm.createContext({
+    configRead: key => key === 'upgradeThumbnails', configAddChangeListener() {},
+    document, window: { addEventListener() {}, localStorage: { getItem: () => null } },
+    setTimeout() { return 1; }, clearTimeout() {}
+  });
+  vm.runInContext(code,context);
+  vm.runInContext("pendingPromotions.set('fixture', 5); runPromotionSweep(); runPromotionSweep();",context);
+  assert.equal(background.style.backgroundImage, 'url("' + high + '"), url("' + low + '")');
+  assert.deepEqual(responsive.changes,[['srcset',high],['src',high]]);
+  assert.deepEqual(custom.changes,[]);
+});

@@ -116,9 +116,34 @@ const PROBE_LADDER = [RANK.maxresdefault];
 // RANK lookup rather than being rewritten to a name that has no custom-variant
 // equivalent.
 const THUMB_URL_RE = /^(?:https?:)?\/\/i[1-9]?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\/(\w+)\.(?:jpg|jpeg|webp|png)(?=[?#]|$)/;
-const THUMB_IN_CSS_RE = /i[1-9]?\.ytimg\.com\/vi(?:_webp)?\/([\w-]+)\//;
+const FIRST_CSS_URL = /^url\(\s*["']?([^\s"')]+)/i;
 
-const DOM_SELECTOR = 'ytlr-thumbnail-details, ytlr-surface-page, thumbnail image';
+const DOM_SELECTOR = [
+  'ytlr-thumbnail-details',
+  'ytlr-surface-page',
+  'thumbnail image',
+  '[style*=".ytimg.com/vi"]',
+  'img[src*=".ytimg.com/vi"]',
+  'img[srcset*=".ytimg.com/vi"]'
+].join(', ');
+
+function thumbnailMatch(url) {
+  const match = THUMB_URL_RE.exec(url || '');
+  return match && RANK[match[2]] !== undefined ? match : null;
+}
+
+function renderedThumbnail(element) {
+  if (element.tagName === 'IMG') {
+    const source = element.getAttribute('srcset');
+    const current = element.currentSrc || element.getAttribute('src');
+    const match = thumbnailMatch(current || (source && source.split(/[\s,]/, 1)[0]));
+    return match && { match, source };
+  }
+  const background = element.style && element.style.backgroundImage;
+  const firstUrl = background && FIRST_CSS_URL.exec(background);
+  const match = firstUrl && thumbnailMatch(firstUrl[1]);
+  return match && { match, background };
+}
 
 // --- Runtime capability ---------------------------------------------------
 // Must be synchronous: the first browse response can arrive before an async
@@ -836,10 +861,8 @@ function sampleRenderedIds() {
 
   const ids = new Set();
   for (let i = 0; i < nodes.length; i++) {
-    const background = nodes[i].style && nodes[i].style.backgroundImage;
-    if (!background) continue;
-    const match = THUMB_IN_CSS_RE.exec(background);
-    if (match) ids.add(match[1]);
+    const thumbnail = renderedThumbnail(nodes[i]);
+    if (thumbnail) ids.add(thumbnail.match[1]);
   }
   // Scrolling new tiles into view is itself a grant of budget. Without this the
   // allowance only refilled on a parse, so scrolling through already-loaded
@@ -952,23 +975,31 @@ function runPromotionSweep() {
   let patched = 0;
   for (let i = 0; i < nodes.length; i++) {
     const element = nodes[i];
-    const background = element.style && element.style.backgroundImage;
-    if (!background) continue;
+    const thumbnail = renderedThumbnail(element);
+    if (!thumbnail) continue;
 
-    const match = THUMB_IN_CSS_RE.exec(background);
-    if (!match) continue;
-
-    const rank = pendingPromotions.get(match[1]);
+    const { match, source, background } = thumbnail;
+    const videoId = match[1];
+    const rank = pendingPromotions.get(videoId);
     if (rank === undefined) continue;
 
-    const next = buildUrl(match[1], QUALITY_NAMES[rank], rank === FLOOR_RANK);
-    if (background.indexOf(next) !== -1) continue;
-
-    // Layered, not replaced: the current image stays visible underneath until
-    // the new one has decoded, so a promotion never flashes an empty tile.
-    element.style.backgroundImage = 'url("' + next + '"), ' + background;
-    applied.add(match[1]);
-    patched++;
+    const next = buildUrl(videoId, QUALITY_NAMES[rank], rank === FLOOR_RANK);
+    if (match[0] !== next || (source && source !== next)) {
+      if (background) {
+        // Keep the old image visible while the verified replacement decodes.
+        element.style.backgroundImage = 'url("' + next + '"), ' + background;
+      } else {
+        // Keep custom or mixed responsive sets under YouTube's control.
+        if (source && !source.split(',').every(candidate => {
+          const image = thumbnailMatch(candidate.trim().split(/\s+/, 1)[0]);
+          return image && image[1] === videoId;
+        })) continue;
+        if (source) element.setAttribute('srcset', next);
+        element.setAttribute('src', next);
+      }
+      patched++;
+    }
+    applied.add(videoId);
   }
 
   // A correction is NOT discarded just because this sweep found no home for it:
