@@ -397,12 +397,22 @@ function upgradeContainer(container) {
   // the watch page the response already carries hq720, so hq720 can be emitted
   // there without a probe and without any risk of a 404.
   let proven = GUARANTEED_RANK;
+  const customSources = new Map();
   for (let i = 0; i < list.length; i++) {
     const entry = list[i];
     if (!entry || typeof entry.url !== 'string') continue;
     const m = THUMB_URL_RE.exec(entry.url);
     const r = m ? RANK[m[2]] : undefined;
     if (r !== undefined && r > proven) proven = r;
+    if (window.__VIDAA_THUMBNAIL_RESOLVER__ && m && /^(?:hq720|hqdefault|sddefault|mqdefault|maxresdefault)_(?:custom_)?[0-9]+$/.test(m[2]) &&
+        typeof entry.width === 'number' && entry.width > 0) {
+      // Custom artwork is often only available with its original CDN query.
+      // Compare sizes within exactly the same variant and keep the full URL.
+      const current = customSources.get(m[0]);
+      if (!current || entry.width > current.width) {
+        customSources.set(m[0], { width: entry.width, url: entry.url });
+      }
+    }
   }
 
   let changed = 0;
@@ -410,7 +420,14 @@ function upgradeContainer(container) {
     const entry = list[i];
     if (!entry) continue;
     if (typeof entry.url !== 'string') continue;
-    changed += upgradeEntry(entry, proven);
+    const match = customSources.size && THUMB_URL_RE.exec(entry.url);
+    const custom = match && customSources.get(match[0]);
+    if (custom && custom.width > entry.width && custom.url !== entry.url) {
+      entry.url = custom.url;
+      changed++;
+    } else {
+      changed += upgradeEntry(entry, proven);
+    }
   }
   return changed;
 }

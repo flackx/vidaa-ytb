@@ -182,3 +182,22 @@ test('VIDAA resolves cached tile backgrounds before they are assigned', () => {
   style.backgroundImage = 'url("' + custom + '")';
   assert.equal(style.background, 'url("' + custom + '")');
 });
+
+test('VIDAA reuses the largest original URL for each custom thumbnail variant', () => {
+  const code = fs.readFileSync(new URL('../src/thumbnail-quality.js', import.meta.url), 'utf8')
+    .replace(/^import .*$/m, '').replaceAll('export function ', 'function ');
+  const ctx = vm.createContext({
+    configRead: key => key === 'upgradeThumbnails', configAddChangeListener() {},
+    document: { addEventListener() {} },
+    window: { addEventListener() {}, __VIDAA_THUMBNAIL_RESOLVER__: true, localStorage: { getItem: () => null } },
+    setTimeout() { return 1; }, clearTimeout() {}
+  });
+  vm.runInContext(code, ctx);
+  const base = 'https://i.ytimg.com/vi/AbCdEf_1234/hq720_custom_';
+  const low = { width: 360, url: base + '2.jpg?sqp=originalSmall' };
+  const high = { width: 720, url: base + '2.jpg?sqp=originalLarge' };
+  const other = { width: 360, url: base + '1.jpg?sqp=differentArtwork' };
+  assert.equal(ctx.upgradeContainer({ sources: [low, high, other] }), 1);
+  assert.equal(low.url, high.url);
+  assert.equal(other.url, base + '1.jpg?sqp=differentArtwork');
+});
