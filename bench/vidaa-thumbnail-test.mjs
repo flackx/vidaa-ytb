@@ -52,9 +52,13 @@ test('saved quality, legacy cache migration, and mixed thumbnail formats', async
     setTimeout() { return 1; },
     clearTimeout() {},
     XMLHttpRequest: class {
-      open(method, url) { requests.push([method, url]); }
+      open(method, url) { this.url = url; requests.push([method, url]); }
       getResponseHeader() { return this.length; }
-      send() { this.status = 200; this.length = '65324'; this.onload(); }
+      send() {
+        this.status = this.url.includes('/missing/') ? 404 : this.url.includes('/transient/') ? 503 : 200;
+        this.length = '65324';
+        this.onload();
+      }
     }
   };
   vm.createContext(context);
@@ -80,4 +84,18 @@ test('saved quality, legacy cache migration, and mixed thumbnail formats', async
   assert.match(alreadyCanonical.url, /maxresdefault\.jpg$/);
   context.upgradeResponseThumbnails(data, 'SEARCH');
   assert.equal(requests.length, 2);
+
+  const missing = { url: 'https://i.ytimg.com/vi/missing/hqdefault.jpg' };
+  const transient = { url: 'https://i.ytimg.com/vi/transient/hqdefault.jpg' };
+  const more = { contents: { sectionListRenderer: { contents: [{
+    videoRenderer: { thumbnail: { thumbnails: [missing, transient] } }
+  }] } } };
+  context.upgradeResponseThumbnails(more, 'SEARCH');
+  idle.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(missing.url, /hqdefault\.jpg$/);
+  assert.match(transient.url, /hqdefault\.jpg$/);
+  context.saveCache();
+  assert.match(cache.get('ytaf-thumb-quality-v2'), /missing:2/);
+  assert.doesNotMatch(cache.get('ytaf-thumb-quality-v2'), /transient:/);
 });
